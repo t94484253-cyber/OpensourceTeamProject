@@ -1,0 +1,12 @@
+{
+  "background": "#F0F7F4",
+  "primary": "#28765F",
+  "primary_pressed": "#1C5947",
+  "primary_light": "#E9F3EF",
+  "text": "#203B38",
+  "muted": "#75817F",
+  "line": "#D4DEDB",
+  "white": "#FFFFFF",
+  "disabled": "#C5D1CD",
+  "yellow": "#F7D76A"
+}

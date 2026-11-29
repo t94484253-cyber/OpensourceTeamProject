@@ -226,6 +226,7 @@ GameObject:
   - component: {fileID: 687726577}
   - component: {fileID: 687726579}
   - component: {fileID: 687726580}
+  - component: {fileID: 687726581}
   m_Layer: 0
   m_Name: CommuteManager
   m_TagString: Untagged
@@ -300,6 +301,18 @@ MonoBehaviour:
   - title: "\uC778\uAC04\uC0AC\uB791\uAD00"
     latitude: 36.76865
     longitude: 126.92755
+  - title: "\uD5A5\uC124 1\uAD00"
+    latitude: 36.77145
+    longitude: 126.92955
+  - title: "\uC720\uB2C8\uD1A0\uD53C\uC544\uAD00"
+    latitude: 36.7712
+    longitude: 126.931
+  - title: "\uD5A5\uC124\uB3C4\uC11C\uAD00"
+    latitude: 36.76955
+    longitude: 126.92845
+  - title: "\uC758\uB8CC\uACFC\uD559\uAD00"
+    latitude: 36.7689
+    longitude: 126.9333
   map: {fileID: 0}
   dayDropdown: {fileID: 0}
   buildingDropdown: {fileID: 0}
@@ -312,6 +325,20 @@ MonoBehaviour:
   mainSceneName: MainScene
   editorLatitude: 36.7929
   editorLongitude: 126.9401
+--- !u!114 &687726581
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 687726573}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 75136f8be6dc9674eb3fd8b7f6274700, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  tileMap: {fileID: 0}
+  koreanFont: {fileID: 0}
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0

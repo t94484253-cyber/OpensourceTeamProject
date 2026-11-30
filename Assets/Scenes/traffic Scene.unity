@@ -288,15 +288,11 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 2d711c2c501b4d8459e4260884213e8c, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  odsayKey: l0Lw3S7o80niHyhGfzWp+GwsNuLuMe5StFoijV0ynPM
-  publicDataKey: 02f6ad1b9cf2226696e88bd591402da2c86efe0c14f634c37f1328ea0dcd1408
-  tagoCityCode: 
+  publicDataKey: ' 1ad3fb2504bc1a0f0b26e87387ca113c8c9a3d1bf19a2e1cab1e1332c7ce5e5f'
   rearStop:
     title: "\uC21C\uCC9C\uD5A5\uB300\uD559\uAD50 \uD6C4\uBB38"
     latitude: 36.7684
     longitude: 126.9289
-  rearStopOdsayId: 352234
-  strictStopMatch: 0
   buildings:
   - title: "\uC778\uAC04\uC0AC\uB791\uAD00"
     latitude: 36.76865
@@ -323,8 +319,10 @@ MonoBehaviour:
   campusButton: {fileID: 0}
   myLocationButton: {fileID: 0}
   mainSceneName: MainScene
-  editorLatitude: 36.7929
-  editorLongitude: 126.9401
+  editorLatitude: 36.7745
+  editorLongitude: 127.0155
+  refreshSeconds: 60
+  maxRefreshCount: 10
 --- !u!114 &687726581
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -337,8 +335,6 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 75136f8be6dc9674eb3fd8b7f6274700, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  tileMap: {fileID: 0}
-  koreanFont: {fileID: 0}
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0

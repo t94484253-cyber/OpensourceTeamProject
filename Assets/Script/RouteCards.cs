@@ -1,143 +1,88 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
-using Newtonsoft.Json.Linq;
 using UnityEngine;
 using UnityEngine.UI;
 
-/// <summary>경로 한 구간 (도보 / 버스 / 지하철)</summary>
-public class RouteStep
+/// <summary>
+/// 실시간 버스 정보(TAGO) 문구를 만듭니다. 응답에 없는 값은 추정하지 않고 "누락/식별 불가/오류"로 구분합니다.
+/// </summary>
+public static class BusLiveText
 {
-    public int type;            // 1 지하철, 2 버스, 3 도보
-    public int minutes;
-    public int distance;
-    public int stationCount;
-    public string startName = "";
-    public string endName = "";
-    public double startLat, startLon;   // 승차 정류장 좌표 (실시간 도착 조회용)
-    public Text arrivalText;            // 실시간 도착 정보를 채울 글자 (버스 구간만)
-    public List<string> lines = new List<string>();
-    public List<Color> lineColors = new List<Color>();
-}
+    public static readonly Color Live = new Color32(214, 64, 55, 255);
+    public static readonly Color Missing = new Color32(110, 120, 135, 255);
+    public static readonly Color Error = new Color32(200, 120, 0, 255);
 
-/// <summary>ODsay 경로 하나를 화면 표시용으로 정리한 데이터</summary>
-public class RouteData
-{
-    public int minutes;
-    public DateTime leave;
-    public DateTime arrive;
-    public bool late;
-    public List<RouteStep> steps = new List<RouteStep>();
-
-    public static RouteData From(JToken route, DateTime start)
+    public static string Arrival(BusRideOption o, out Color color)
     {
-        RouteData d = new RouteData();
-        double total = (double?)route["info"]?["totalTime"] ?? 0;
-        d.minutes = Mathf.CeilToInt((float)total);
-        d.leave = start;
-        d.arrive = start.AddMinutes(total);
-        d.late = false;
-
-        JArray subs = route["subPath"] as JArray;
-        if (subs == null) return d;
-
-        foreach (JToken s in subs)
+        BusLiveInfo l = o.live;
+        switch (l.state)
         {
-            RouteStep st = new RouteStep();
-            st.type = (int?)s["trafficType"] ?? 0;
-            st.minutes = (int?)s["sectionTime"] ?? 0;
-            st.distance = Mathf.RoundToInt((float)((double?)s["distance"] ?? 0));
-            st.stationCount = (int?)s["stationCount"] ?? 0;
-            st.startName = (string)s["startName"] ?? "";
-            st.endName = (string)s["endName"] ?? "";
-            st.startLat = (double?)s["startY"] ?? 0;
-            st.startLon = (double?)s["startX"] ?? 0;
-
-            JArray lanes = s["lane"] as JArray;
-            if (lanes != null)
-            {
-                foreach (JToken lane in lanes)
+            case ArrivalState.ApiError:
+                color = Error; return "[API 오류] 실시간 도착 조회 실패 · " + l.error;
+            case ArrivalState.NoPrediction:
+                color = Missing; return "[도착 예측 누락] 현재 실시간 도착 예정 정보(arrtime) 없음 · 운행 종료·차고지 대기 등";
+            case ArrivalState.Predicted:
+                color = Live;
+                StringBuilder b = new StringBuilder();
+                for (int i = 0; i < l.arrivals.Count && i < 2; i++)
                 {
-                    if (st.type == 2)
-                    {
-                        string no = ((string)lane["busNo"] ?? "").Split('(')[0].Trim();
-                        if (no.Length == 0) continue;
-                        st.lines.Add(no);
-                        st.lineColors.Add(BusColor((int?)lane["type"] ?? 0));
-                    }
-                    else if (st.type == 1)
-                    {
-                        string nm = (string)lane["name"] ?? "지하철";
-                        st.lines.Add(nm.Replace("수도권 ", ""));
-                        st.lineColors.Add(SubwayColor((int?)lane["subwayCode"] ?? 0));
-                    }
+                    BusArrivalEntry e = l.arrivals[i];
+                    if (i > 0) b.Append("\n다음 ");
+                    b.Append(Seconds(e.arrSeconds)).Append(" 후 도착 예정");
+                    b.Append(e.prevStops.HasValue ? " · " + e.prevStops.Value + "정류장 전" : " · 남은 정류장 수 미제공");
                 }
-            }
-            d.steps.Add(st);
-        }
-        return d;
-    }
-
-    static Color Hex(int rgb)
-    {
-        return new Color(((rgb >> 16) & 255) / 255f, ((rgb >> 8) & 255) / 255f, (rgb & 255) / 255f, 1f);
-    }
-
-    // ODsay 버스 종류 → 색 (간선=파랑, 지선=초록, 광역/급행=빨강 ...)
-    public static Color BusColor(int type)
-    {
-        switch (type)
-        {
-            case 6: case 11: return Hex(0x3B6FE0);
-            case 12: case 3: case 20: return Hex(0x2EAA5C);
-            case 2: case 4: case 14: case 15: case 5: return Hex(0xD9473F);
-            case 13: return Hex(0xD9A100);
-            default: return Hex(0x2EAA5C);
+                return b.ToString();
+            default:
+                color = Missing; return "실시간 도착 정보 확인 중...";
         }
     }
 
-    public static Color SubwayColor(int code)
+    public static string Location(BusRideOption o)
     {
-        switch (code)
-        {
-            case 1: return Hex(0x0052A4);
-            case 2: return Hex(0x00A84D);
-            case 3: return Hex(0xEF7C1C);
-            case 4: return Hex(0x00A5DE);
-            case 5: return Hex(0x996CAC);
-            case 6: return Hex(0xCD7C2F);
-            case 7: return Hex(0x747F00);
-            case 8: return Hex(0xE6186C);
-            case 9: return Hex(0xBDB092);
-            default: return Hex(0x3B6FE0);
-        }
-    }
-
-    /// <summary>카드를 쓸 수 없을 때(씬에 연결 안 됨) 쓰는 글자 형태</summary>
-    public string ToText(int index)
-    {
+        BusLiveInfo l = o.live;
+        if (l.state != ArrivalState.Predicted) return "";
         StringBuilder b = new StringBuilder();
-        b.AppendLine("\n[경로 " + index + "] 예상 " + minutes + "분");
-        b.AppendLine("출발 " + leave.ToString("MM/dd HH:mm") + " → 도착 " + arrive.ToString("HH:mm"));
-        if (late) b.AppendLine("주의: 계산된 출발 시각이 이미 지났어요.");
-        foreach (RouteStep s in steps)
+        for (int i = 0; i < l.arrivals.Count && i < 2; i++)
         {
-            if (s.type == 3) { b.AppendLine("도보 " + s.minutes + "분 · 약 " + s.distance + "m"); continue; }
-            string names = s.lines.Count == 0 ? "노선 정보 없음" : string.Join(" / ", s.lines.ToArray());
-            b.AppendLine((s.type == 2 ? "버스 " : "전철 ") + names + ": " + s.startName + " → " + s.endName + " (" + s.minutes + "분)");
+            BusArrivalEntry e = l.arrivals[i];
+            if (i > 0) b.Append("\n");
+            b.Append(i == 0 ? "첫 차량: " : "다음 차량: ");
+            switch (e.loc)
+            {
+                case VehicleLocState.Matched:
+                    b.Append(e.vehicleNo).Append(" · 현재 ").Append(e.vehicleNodeName)
+                     .Append(" (노선 순번 ").Append(e.vehicleNodeOrd).Append(")"); break;
+                case VehicleLocState.NotFound:
+                    b.Append("[위치 식별 불가] 남은 정류장 수와 순번이 일치하는 차량 없음"); break;
+                case VehicleLocState.Ambiguous:
+                    b.Append("[위치 식별 불가] 일치 후보 ").Append(e.candidateCount).Append("대로 특정 불가"); break;
+                case VehicleLocState.NoStopCount:
+                    b.Append("[위치 식별 불가] 남은 정류장 수(arrprevstationcnt) 미제공"); break;
+                case VehicleLocState.ApiError:
+                    b.Append("[위치 API 오류] ").Append(l.locError); break;
+                default:
+                    b.Append("위치 확인 전"); break;
+            }
         }
         return b.ToString();
     }
+
+    public static string Seconds(int s)
+    {
+        if (s < 60) return s + "초";
+        return (s / 60) + "분" + (s % 60 > 0 ? " " + (s % 60) + "초" : "");
+    }
+
+    public static string Meters(double m) { return m >= 1000 ? (m / 1000).ToString("0.0") + "km" : Mathf.RoundToInt((float)m) + "m"; }
 }
 
-/// <summary>환승 앱처럼 보이는 경로 카드를 코드로 만들어 줍니다. (legacy uGUI Image/Text 사용)</summary>
+/// <summary>정방향 버스 노선 카드를 코드로 만들어 줍니다. (legacy uGUI Image/Text 사용)</summary>
 public static class RouteCardView
 {
     static readonly Color Ink = new Color32(30, 40, 55, 255);
     static readonly Color Sub = new Color32(110, 120, 135, 255);
     static readonly Color Line = new Color32(228, 232, 238, 255);
-    static readonly Color WalkGray = new Color32(214, 219, 227, 255);
-    static readonly Color Alert = new Color32(214, 64, 55, 255);
 
     public static void Clear(RectTransform root)
     {
@@ -151,113 +96,70 @@ public static class RouteCardView
         t.horizontalOverflow = HorizontalWrapMode.Wrap;
     }
 
-    public static void Add(RectTransform root, Font font, RouteData d, int index)
+    /// <summary>TAGO routetp(일반/좌석/급행/마을 등) → 배지 색</summary>
+    public static Color RouteColor(string routeType)
     {
-        GameObject card = Box(root, "RouteCard" + index, Color.white).gameObject;
-        VLG(card, 28, 14);
+        string t = routeType ?? "";
+        if (t.Contains("급행") || t.Contains("광역") || t.Contains("좌석")) return Hex(0xD9473F);
+        if (t.Contains("마을")) return Hex(0xD9A100);
+        if (t.Contains("간선")) return Hex(0x3B6FE0);
+        return Hex(0x2EAA5C);
+    }
 
-        // 1) 큰 소요 시간 + 출발/도착 시각
+    static Color Hex(int rgb)
+    {
+        return new Color(((rgb >> 16) & 255) / 255f, ((rgb >> 8) & 255) / 255f, (rgb & 255) / 255f, 1f);
+    }
+
+    public static void Add(RectTransform root, Font font, BusRideOption o, int index, string destTitle, double destWalkMeters)
+    {
+        GameObject card = Box(root, "RideCard" + index, Color.white).gameObject;
+        VLG(card, 28, 12);
+
+        // 1) 노선 배지 + 노선 종류
         GameObject head = Obj("Head", card.transform);
-        HLG(head, 12, TextAnchor.LowerLeft, false);
-        Text big = Txt(head.transform, font, d.minutes + "분", 64, Ink, TextAnchor.LowerLeft, FontStyle.Bold);
-        Le(big.gameObject, -1, -1, 0, -1, -1);
-        Text range = Txt(head.transform, font,
-            d.leave.ToString("HH:mm") + " 출발 → " + d.arrive.ToString("HH:mm") + " 도착",
-            25, Sub, TextAnchor.LowerRight, FontStyle.Normal);
-        Le(range.gameObject, -1, -1, 1, -1, -1);
+        HLG(head, 14, TextAnchor.MiddleLeft, false);
+        GameObject pill = Box(head.transform, "Pill", RouteColor(o.routeType)).gameObject;
+        HorizontalLayoutGroup ph = HLG(pill, 0, TextAnchor.MiddleCenter, true);
+        ph.padding = new RectOffset(18, 18, 6, 6);
+        Le(pill, -1, -1, 0, -1, -1);
+        Txt(pill.transform, font, o.routeNo + "번", 34, Color.white, TextAnchor.MiddleCenter, FontStyle.Bold);
+        Text kind = Txt(head.transform, font, (string.IsNullOrEmpty(o.routeType) ? "" : o.routeType + " · ") + "후문 방면(정방향 확인)",
+            24, Sub, TextAnchor.MiddleLeft, FontStyle.Normal);
+        Le(kind.gameObject, -1, -1, 1, -1, -1);
 
-        if (d.late)
-        {
-            Text warn = Txt(card.transform, font, "계산된 출발 시각이 이미 지났어요", 24, Alert, TextAnchor.UpperLeft, FontStyle.Bold);
-            warn.horizontalOverflow = HorizontalWrapMode.Wrap;
-        }
+        // 2) 실시간 도착 / 차량 위치 (CommuteController 가 갱신)
+        Color c;
+        string arr = BusLiveText.Arrival(o, out c);
+        o.arrivalText = Txt(card.transform, font, arr, 30, c, TextAnchor.UpperLeft, FontStyle.Bold);
+        o.locationText = Txt(card.transform, font, BusLiveText.Location(o), 22, Sub, TextAnchor.UpperLeft, FontStyle.Normal);
 
-        // 2) 구간별 색 막대 (너비는 소요 시간에 비례)
-        GameObject bar = Obj("Bar", card.transform);
-        HorizontalLayoutGroup bh = HLG(bar, 3, TextAnchor.MiddleCenter, true);
-        Le(bar, -1, -1, -1, 46, 46);
-        foreach (RouteStep s in d.steps)
-        {
-            if (s.minutes <= 0) continue;
-            bool walk = s.type == 3;
-            Color c = walk ? WalkGray : (s.lineColors.Count > 0 ? s.lineColors[0] : RouteData.BusColor(0));
-            Image seg = Box(bar.transform, walk ? "WalkSeg" : "RideSeg", c);
-            Le(seg.gameObject, 64, 0, s.minutes, -1, -1);
-            Text label = Txt(seg.transform, font, s.minutes + "분", 22, walk ? Ink : Color.white,
-                TextAnchor.MiddleCenter, FontStyle.Bold);
-            label.horizontalOverflow = HorizontalWrapMode.Overflow;
-            Stretch(label.rectTransform);
-        }
-
-        // 3) 구분선
         Image div = Box(card.transform, "Divider", Line);
         Le(div.gameObject, -1, -1, -1, 2, 2);
 
-        // 4) 단계별 안내
-        foreach (RouteStep s in d.steps)
-        {
-            if (s.type == 3 && s.minutes <= 0) continue;
-            AddStepRow(card.transform, font, s);
-        }
+        // 3) 승차 → 하차 → 건물 (모두 응답값·좌표 직선거리만 사용)
+        Txt(card.transform, font, o.board.name + " 승차", 30, Ink, TextAnchor.UpperLeft, FontStyle.Bold);
+        Txt(card.transform, font, "현재 위치에서 직선거리 약 " + BusLiveText.Meters(o.board.distance), 22, Sub, TextAnchor.UpperLeft, FontStyle.Normal);
+        Txt(card.transform, font, o.stopCount + "개 정류장 이동 · " + o.verifyNote, 22, Sub, TextAnchor.UpperLeft, FontStyle.Normal);
+        Txt(card.transform, font, o.alight.name + " 하차", 28, Ink, TextAnchor.UpperLeft, FontStyle.Normal);
+        if (!string.IsNullOrEmpty(destTitle))
+            Txt(card.transform, font, "하차 정류장 → " + destTitle + " 직선거리 약 " + BusLiveText.Meters(destWalkMeters), 22, Sub, TextAnchor.UpperLeft, FontStyle.Normal);
+        Txt(card.transform, font, "전체 소요시간 미확인 (도보·승차 시간은 제공하지 않음)", 22, Sub, TextAnchor.UpperLeft, FontStyle.Italic);
     }
 
-    static void AddStepRow(Transform parent, Font font, RouteStep s)
+    /// <summary>카드 없이 글자로만 보여 줄 때</summary>
+    public static string ToText(BusRideOption o, int index, string destTitle, double destWalkMeters)
     {
-        bool walk = s.type == 3;
-        GameObject row = Obj("Step", parent);
-        HLG(row, 20, TextAnchor.UpperLeft, false);
-
-        // 왼쪽 아이콘 칸
-        Color iconColor = walk ? WalkGray : (s.lineColors.Count > 0 ? s.lineColors[0] : RouteData.BusColor(0));
-        Image icon = Box(row.transform, "Icon", iconColor);
-        Le(icon.gameObject, 84, 84, 0, 84, 84);
-        Text it = Txt(icon.transform, font, walk ? "도보" : (s.type == 2 ? "버스" : "지하철"), 22,
-            walk ? Ink : Color.white, TextAnchor.MiddleCenter, FontStyle.Bold);
-        it.horizontalOverflow = HorizontalWrapMode.Overflow;
-        Stretch(it.rectTransform);
-
-        // 오른쪽 설명 칸
-        GameObject col = Obj("Info", row.transform);
-        VLG(col, 0, 6);
-        Le(col, -1, -1, 1, -1, -1);
-
-        if (walk)
-        {
-            Txt(col.transform, font, "도보 " + s.minutes + "분", 30, Ink, TextAnchor.UpperLeft, FontStyle.Bold);
-            if (s.distance > 0)
-                Txt(col.transform, font, "약 " + s.distance + "m", 24, Sub, TextAnchor.UpperLeft, FontStyle.Normal);
-            return;
-        }
-
-        Txt(col.transform, font, s.startName + " 승차", 30, Ink, TextAnchor.UpperLeft, FontStyle.Bold);
-
-        // 노선 배지 (402, 1호선 ...)
-        if (s.lines.Count > 0)
-        {
-            GameObject badges = Obj("Badges", col.transform);
-            HLG(badges, 10, TextAnchor.MiddleLeft, false);
-            Le(badges, -1, -1, -1, 44, 44);
-            for (int i = 0; i < s.lines.Count; i++)
-            {
-                GameObject pill = Box(badges.transform, "Pill", i < s.lineColors.Count ? s.lineColors[i] : RouteData.BusColor(0)).gameObject;
-                HorizontalLayoutGroup ph = HLG(pill, 0, TextAnchor.MiddleCenter, true);
-                ph.padding = new RectOffset(16, 16, 4, 4);
-                Le(pill, -1, -1, 0, -1, -1);
-                Txt(pill.transform, font, s.lines[i], 26, Color.white, TextAnchor.MiddleCenter, FontStyle.Bold);
-            }
-        }
-
-        // 실시간 도착 칸 (CommuteController 가 값을 채움)
-        if (s.type == 2)
-        {
-            s.arrivalText = Txt(col.transform, font, "실시간 도착 정보 확인 중...", 26, Sub, TextAnchor.UpperLeft, FontStyle.Bold);
-        }
-
-        string ride = s.minutes + "분";
-        if (s.stationCount > 0) ride += " · " + s.stationCount + "개 " + (s.type == 2 ? "정류장" : "역") + " 이동";
-        Txt(col.transform, font, ride, 24, Sub, TextAnchor.UpperLeft, FontStyle.Normal);
-        if (!string.IsNullOrEmpty(s.endName))
-            Txt(col.transform, font, s.endName + " 하차", 26, Ink, TextAnchor.UpperLeft, FontStyle.Normal);
+        Color c;
+        StringBuilder b = new StringBuilder();
+        b.AppendLine("\n[" + index + "] " + o.routeNo + "번 · " + o.board.name + " 승차 → " + o.alight.name + " 하차 (" + o.stopCount + "개 정류장)");
+        b.AppendLine(BusLiveText.Arrival(o, out c));
+        string loc = BusLiveText.Location(o);
+        if (loc.Length > 0) b.AppendLine(loc);
+        b.AppendLine("출발 정류장 직선 약 " + BusLiveText.Meters(o.board.distance) +
+                     (string.IsNullOrEmpty(destTitle) ? "" : " · 하차 후 " + destTitle + " 직선 약 " + BusLiveText.Meters(destWalkMeters)));
+        b.AppendLine("전체 소요시간 미확인");
+        return b.ToString();
     }
 
     // ───────── 작은 도우미들 ─────────
@@ -293,14 +195,6 @@ public static class RouteCardView
         t.horizontalOverflow = HorizontalWrapMode.Wrap;
         t.verticalOverflow = VerticalWrapMode.Overflow;
         return t;
-    }
-
-    static void Stretch(RectTransform rt)
-    {
-        rt.anchorMin = Vector2.zero;
-        rt.anchorMax = Vector2.one;
-        rt.offsetMin = Vector2.zero;
-        rt.offsetMax = Vector2.zero;
     }
 
     static LayoutElement Le(GameObject g, float minW, float prefW, float flexW, float minH, float prefH)

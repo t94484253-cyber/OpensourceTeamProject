@@ -20,9 +20,14 @@ using Unity.Notifications.Android;
 ///
 /// 알림 예시
 ///   제목: 등교 준비 · 첫 수업 09:00
-///   내용: 집 나설 때(08:05) 맑음 12℃ / 돌아올 때(18:00) 비가 와요 8℃
+///   내용: 수업 1시간 전(08:00) 맑음 12℃ / 돌아올 때(18:00) 비가 와요 8℃
 ///         우산을 챙기세요.
-///         08:12까지 신창역 정류장 도착 (버스 123번)
+///         버스: 신창역 정류장 → 123번 (후문 방면 · 7개 정류장)
+///         예상 버스 도착까지 N분 (HH:mm 조회 기준 · 전체 소요시간 미확인)
+///
+/// 버스 정보는 공공데이터포털(TAGO) 실시간 도착 예정 응답값(arrtime)만 씁니다.
+/// arrtime 은 "정류장에 버스가 오기까지 남은 시간"이지 총 통학시간이 아니므로,
+/// 출발 시각을 역산하지 않고 전체 소요시간은 "미확인"으로 표시합니다.
 ///
 /// 알림은 앱이 꺼져 있어도 울리지만, 내용(날씨·버스)은 "예약하던 시점"의 값입니다.
 /// 그래서 앱을 열 때마다 최신 예보로 다시 예약합니다.
@@ -34,7 +39,7 @@ public class MorningAlarmService : MonoBehaviour
     // ───────── 설정값 ─────────
     // 알림 시각(첫 수업 몇 분 전)과 켜기/끄기는 설정 화면에서 바꿉니다 → AlarmSettings
     const int ArriveBeforeClassMinutes = 20;   // 후문 도착 목표: 첫 수업 20분 전 (CommuteController와 동일)
-    const int FallbackLeaveBeforeClass = 60;   // 버스 정보가 없을 때 "집 나설 때"로 쓸 값
+    const int WeatherBeforeClassMinutes = 60;  // 등교 시간대 날씨를 볼 시각 (수업 1시간 전, 통학시간과 무관)
     const int PlanDays = 7;                    // 며칠 앞까지 예약할지
     const double AtCampusRadiusMeters = 1500;  // 학교 근처에서 연 앱은 "집"으로 저장하지 않음
     const float MinRerunSeconds = 1200f;       // 앱 복귀 시 재예약 최소 간격 (20분)
@@ -47,14 +52,10 @@ public class MorningAlarmService : MonoBehaviour
     const double EditorHomeLon = 126.9401;
 
     const string ChannelId = "morning_alarm";
-    // 국토교통부 TAGO 버스노선정보 (공공데이터포털)
-    const string TagoBase = "https://apis.data.go.kr/1613000/BusRouteInfoInqireService/";
     const string TimetableKey = "ConvenienceApp.WeeklyTimetable.v1";
 
     // PlayerPrefs 키
-    const string PrefOdsayKey = "MorningAlarm.OdsayKey";
     const string PrefPublicKey = "MorningAlarm.PublicDataKey";
-    const string PrefCityCode = "MorningAlarm.CityCode";
     const string PrefStopTitle = "MorningAlarm.StopTitle";
     const string PrefStopLat = "MorningAlarm.StopLat";
     const string PrefStopLon = "MorningAlarm.StopLon";
@@ -83,12 +84,11 @@ public class MorningAlarmService : MonoBehaviour
         if (instance != null) instance.KickSoon(seconds);
     }
 
-    /// <summary>CommuteController가 교통 설정(인증키·후문 좌표)을 알려주는 함수.</summary>
-    public static void SaveCommuteConfig(string odsayKey, string stopTitle, double stopLat, double stopLon)
+    /// <summary>CommuteController가 후문 정류장 이름·좌표를 알려주는 함수.</summary>
+    public static void SaveCommuteConfig(string stopTitle, double stopLat, double stopLon)
     {
         try
         {
-            if (!string.IsNullOrWhiteSpace(odsayKey)) PlayerPrefs.SetString(PrefOdsayKey, odsayKey.Trim());
             if (!string.IsNullOrWhiteSpace(stopTitle)) PlayerPrefs.SetString(PrefStopTitle, stopTitle);
             if (!(stopLat == 0 && stopLon == 0))
             {
@@ -100,16 +100,15 @@ public class MorningAlarmService : MonoBehaviour
         catch (Exception e) { Debug.LogWarning("[MorningAlarm] 교통 설정 저장 실패: " + e.Message); }
     }
 
-    /// <summary>CommuteController가 공공데이터포털 인증키와 TAGO 도시코드를 알려주는 함수.</summary>
-    public static void SaveBusInfoConfig(string publicDataKey, string cityCode)
+    /// <summary>CommuteController가 공공데이터포털 인증키를 알려주는 함수. (도시코드는 근접 정류소 응답의 citycode 사용)</summary>
+    public static void SaveBusInfoConfig(string publicDataKey)
     {
         try
         {
             PlayerPrefs.SetString(PrefPublicKey, (publicDataKey ?? "").Trim());
-            PlayerPrefs.SetString(PrefCityCode, (cityCode ?? "").Trim());
             PlayerPrefs.Save();
         }
-        catch (Exception e) { Debug.LogWarning("[MorningAlarm] 버스 운행 정보 설정 저장 실패: " + e.Message); }
+        catch (Exception e) { Debug.LogWarning("[MorningAlarm] 버스 정보 설정 저장 실패: " + e.Message); }
     }
 
     /// <summary>
@@ -201,22 +200,13 @@ public class MorningAlarmService : MonoBehaviour
 
     class HourWx { public int code = -1; public float temp = float.NaN; public int pop = -1; }
 
-    class RouteInfo
+    /// <summary>예약 시점에 조회한 버스 정보 (TAGO 실시간 응답값만)</summary>
+    class BusSnapshot
     {
-        public double totalMinutes;
-        public int firstWalkMinutes;
-        public string boardStop;
-        public string boardLine;     // 예: "402번 버스" / "1호선"
-        public bool boardIsBus;
-        public string busNo;         // 예: "402"
-        public BusSchedule schedule; // 첫차·막차·배차간격 (없을 수 있음)
-    }
-
-    class BusSchedule
-    {
-        public int firstMinute = -1;   // 첫차 (하루 중 분)
-        public int lastMinute = -1;    // 막차 (자정을 넘으면 1440 이상)
-        public int weekdayInterval, saturdayInterval, sundayInterval;   // 배차간격(분), 0 이면 정보 없음
+        public TagoErrorKind error;      // None 이 아니면 API 오류
+        public string errorMessage = "";
+        public BusRideOption ride;       // 집 → 후문 정방향 노선 (없으면 null)
+        public DateTime fetchedAt;
     }
 
     // ───────── 전체 흐름 ─────────
@@ -280,22 +270,11 @@ public class MorningAlarmService : MonoBehaviour
         Dictionary<string, HourWx> weather = null;
         yield return FetchWeather(wxLat, wxLon, w => weather = w);
 
-        // 6) 버스 경로 (집 → 후문). 인증키·집 좌표가 있을 때만
-        RouteInfo route = null;
-        string odsayKey = PlayerPrefs.GetString(PrefOdsayKey, "");
-        if (hasHome && !string.IsNullOrWhiteSpace(odsayKey))
-            yield return FetchRoute(odsayKey, homeLat, homeLon, campusLat, campusLon, r => route = r);
-
-        // 6-2) 노선 운행 정보 (첫차·막차·배차간격). 공공데이터포털 인증키와 도시코드가 있을 때만
+        // 6) 버스 (집 → 후문). 공공데이터포털 인증키·집 좌표가 있을 때만, TAGO 실시간 응답값만 사용
+        BusSnapshot bus = null;
         string dataKey = PlayerPrefs.GetString(PrefPublicKey, "");
-        string cityCode = PlayerPrefs.GetString(PrefCityCode, "").Trim();
-        if (!string.IsNullOrWhiteSpace(dataKey))
-        {
-            if (string.IsNullOrEmpty(cityCode))
-                yield return LogCityCodes(dataKey);   // 도시코드를 모르면 목록을 Console 에 출력
-            else if (route != null && route.boardIsBus && !string.IsNullOrEmpty(route.busNo))
-                yield return FetchBusSchedule(dataKey, cityCode, route.busNo, s => route.schedule = s);
-        }
+        if (hasHome && !string.IsNullOrWhiteSpace(dataKey))
+            yield return FetchBus(dataKey, homeLat, homeLon, campusLat, campusLon, b => bus = b);
 
         // 7) 알림 만들어 예약
         bool weatherOk = weather != null && weather.Count > 0;
@@ -305,7 +284,7 @@ public class MorningAlarmService : MonoBehaviour
         foreach (AlarmPlan a in alarms)
         {
             string title, body;
-            Compose(a, weather, route, stopTitle, out title, out body);
+            Compose(a, weather, bus, stopTitle, out title, out body);
             Schedule(a, title, body, weatherOk);
         }
     }
@@ -507,260 +486,67 @@ public class MorningAlarmService : MonoBehaviour
         return s;
     }
 
-    // ───────── 버스 경로 (ODsay) ─────────
+    // ───────── 버스 (TAGO 실시간 도착 예정) ─────────
 
-    IEnumerator FetchRoute(string key, double fromLat, double fromLon, double toLat, double toLon, Action<RouteInfo> done)
+    // 집 → 후문 정방향 노선을 찾고, 정류장 실시간 도착 예정(arrtime)을 한 번 조회합니다.
+    // 여러 노선이면 도착 예정이 있는 노선 중 가장 빨리 오는 것, 없으면 집에서 가장 가까운 정류장 노선.
+    IEnumerator FetchBus(string key, double fromLat, double fromLon, double toLat, double toLon, Action<BusSnapshot> done)
     {
-        string url = "https://api.odsay.com/v1/api/searchPubTransPathR?output=json&lang=0" +
-                     "&SX=" + F(fromLon) + "&SY=" + F(fromLat) +
-                     "&EX=" + F(toLon) + "&EY=" + F(toLat) +
-                     "&apiKey=" + UnityWebRequest.EscapeURL(key.Trim());
-        using (UnityWebRequest req = UnityWebRequest.Get(url))
+        BusSnapshot snap = new BusSnapshot();
+        RideSearchResult found = null;
+        yield return TagoBusService.FindForwardRides(key, fromLat, fromLon, toLat, toLon, r => found = r);
+        snap.fetchedAt = DateTime.Now;
+        if (found.error != TagoErrorKind.None)
         {
-            req.timeout = 25;
-            yield return req.SendWebRequest();
-            if (req.result != UnityWebRequest.Result.Success)
-            {
-                // 인증키가 들어간 URL은 로그에 남기지 않습니다.
-                Debug.LogWarning("[MorningAlarm] 교통 요청 실패");
-                done(null);
-            }
-            else
-            {
-                done(ParseRoute(req.downloadHandler.text));
-            }
+            snap.error = found.error; snap.errorMessage = found.errorMessage;
+            done(snap); yield break;
         }
-    }
-
-    static RouteInfo ParseRoute(string json)
-    {
-        try
+        if (found.options.Count == 0 && found.partialApiFailures > 0)
         {
-            JObject root = JObject.Parse(json);
-            if (root["error"] != null || (int?)root["result"]?["searchType"] != 0) return null;
-
-            JArray paths = root["result"]?["path"] as JArray;
-            JToken best = null; double bestMin = double.MaxValue;
-            if (paths != null)
-                foreach (JToken p in paths)
-                {
-                    double m = (double?)p["info"]?["totalTime"] ?? 0;
-                    if (m > 0 && m < bestMin) { bestMin = m; best = p; }
-                }
-            if (best == null) return null;
-
-            RouteInfo info = new RouteInfo { totalMinutes = bestMin };
-            JArray subs = best["subPath"] as JArray;
-            if (subs != null)
-            {
-                JToken first = subs.FirstOrDefault();
-                if (first != null && (int?)first["trafficType"] == 3)
-                    info.firstWalkMinutes = (int?)first["sectionTime"] ?? 0;
-
-                JToken ride = subs.FirstOrDefault(t => (int?)t["trafficType"] == 1 || (int?)t["trafficType"] == 2);
-                if (ride != null)
-                {
-                    int type = (int?)ride["trafficType"] ?? 0;
-                    info.boardStop = (string)ride["startName"];
-                    JArray lanes = ride["lane"] as JArray;
-                    if (lanes != null && lanes.Count > 0)
-                    {
-                        List<string> names = new List<string>();
-                        foreach (JToken lane in lanes.Take(2))
-                        {
-                            string n = type == 2 ? (string)lane["busNo"] : (string)lane["name"];
-                            if (!string.IsNullOrEmpty(n)) n = n.Split('(')[0].Trim();   // "402(신정호관광지행)" → "402"
-                            if (!string.IsNullOrEmpty(n)) names.Add(n);
-                        }
-                        if (names.Count > 0)
-                        {
-                            info.boardIsBus = type == 2;
-                            if (type == 2) info.busNo = names[0];
-                            info.boardLine = type == 2 ? string.Join("/", names) + "번 버스" : string.Join("/", names);
-                        }
-                    }
-                }
-            }
-            return info;
+            snap.error = TagoErrorKind.Service; snap.errorMessage = found.lastPartialError;
+            done(snap); yield break;
         }
-        catch (Exception e)
+        // 알림 예약 때는 호출 수를 줄이려고 가까운 3개 노선만 조회
+        List<BusRideOption> list = found.options.Take(3).ToList();
+        foreach (BusRideOption o in list) yield return TagoBusService.RefreshLive(key, o);
+        snap.fetchedAt = DateTime.Now;
+        snap.ride = list
+            .OrderBy(o => o.live.state == ArrivalState.Predicted ? 0 : 1)
+            .ThenBy(o => o.live.state == ArrivalState.Predicted ? o.live.arrivals[0].arrSeconds : int.MaxValue)
+            .ThenBy(o => o.board.distance)
+            .FirstOrDefault();
+        done(snap);
+    }
+
+    // 알림 본문에 붙일 버스 문구. 정류장 도착 대기시간(arrtime)은 총 통학시간이 아니므로 출발 시각 계산에 쓰지 않습니다.
+    static string BusLines(BusSnapshot bus, DateTime fireTime)
+    {
+        if (bus == null) return null;
+        if (bus.error != TagoErrorKind.None)
+            return "버스: [API 오류] " + TagoBusService.ErrorKindText(bus.error) + " · " + bus.errorMessage;
+        if (bus.ride == null) return "버스: 집 근처에서 후문 방면 정방향 노선을 찾지 못했어요";
+
+        BusRideOption o = bus.ride;
+        StringBuilder sb = new StringBuilder();
+        sb.Append("버스: ").Append(o.board.name).Append(" 정류장 → ").Append(o.routeNo).Append("번 (후문 방면 · ")
+          .Append(o.stopCount).Append("개 정류장)");
+        string at = bus.fetchedAt.ToString("HH:mm");
+        switch (o.live.state)
         {
-            Debug.LogWarning("[MorningAlarm] 교통 응답 해석 실패: " + e.Message);
-            return null;
+            case ArrivalState.ApiError:
+                sb.Append("\n[API 오류] 실시간 도착 조회 실패 · ").Append(o.live.error); break;
+            case ArrivalState.NoPrediction:
+                sb.Append("\n[도착 예측 누락] ").Append(at).Append(" 조회 시점에 실시간 도착 예정 정보 없음"); break;
+            case ArrivalState.Predicted:
+                BusArrivalEntry e = o.live.arrivals[0];
+                DateTime busAt = bus.fetchedAt.AddSeconds(e.arrSeconds);
+                if (busAt >= fireTime)
+                    sb.Append("\n예상 버스 도착까지 ").Append(BusLiveText.Seconds(e.arrSeconds))
+                      .Append(" (").Append(at).Append(" 조회 기준 · 전체 소요시간 미확인)");
+                else
+                    sb.Append("\n실시간 도착 예정은 ").Append(at).Append(" 조회값이라 알림 시점엔 지난 정보예요. 교통 화면에서 확인하세요 (전체 소요시간 미확인)");
+                break;
         }
-    }
-
-    // ───────── 버스 노선 운행 정보 (TAGO 버스노선정보) ─────────
-
-    // 인증키는 "인코딩된 키"와 "디코딩된 키" 두 가지로 발급되는데, 어느 쪽을 넣어도 되게 맞춰 줌
-    static string EncodeKey(string key)
-    {
-        key = key.Trim();
-        if (key.Contains("%")) key = UnityWebRequest.UnEscapeURL(key);
-        return UnityWebRequest.EscapeURL(key);
-    }
-
-    IEnumerator GetText(string url, Action<string> done)
-    {
-        using (UnityWebRequest req = UnityWebRequest.Get(url))
-        {
-            req.timeout = 20;
-            yield return req.SendWebRequest();
-            if (req.result != UnityWebRequest.Result.Success)
-            {
-                // 인증키가 들어간 주소는 로그에 남기지 않습니다.
-                string body = req.downloadHandler != null ? req.downloadHandler.text : "";
-                if (body != null && body.Length > 200) body = body.Substring(0, 200);
-                Debug.LogWarning("[MorningAlarm] 버스 노선정보 요청 실패 (" + req.responseCode + ") " +
-                                 url.Split('?')[0] + " / " + req.error + " / " + body);
-                done(null);
-            }
-            else done(req.downloadHandler.text);
-        }
-    }
-
-    // response.body.items.item 을 항상 목록으로 돌려줌 (결과가 1개면 배열이 아니라 객체로 오기 때문)
-    static List<JToken> ItemsOf(string json)
-    {
-        List<JToken> list = new List<JToken>();
-        try
-        {
-            JToken items = JObject.Parse(json)["response"]?["body"]?["items"];
-            JToken item = items is JObject ? items["item"] : null;
-            if (item is JArray arr) list.AddRange(arr);
-            else if (item != null) list.Add(item);
-        }
-        catch { }
-        return list;
-    }
-
-    static string ResultOf(string json)
-    {
-        try
-        {
-            JToken h = JObject.Parse(json)["response"]?["header"];
-            return (h?["resultCode"]?.ToString() ?? "?") + " " + (h?["resultMsg"]?.ToString() ?? "");
-        }
-        catch { return "응답 해석 실패: " + (json.Length > 120 ? json.Substring(0, 120) : json); }
-    }
-
-    // 도시코드를 모를 때: 목록을 Console 에 찍어서 Inspector 의 Tago City Code 에 넣을 수 있게 함
-    IEnumerator LogCityCodes(string key)
-    {
-        string json = null;
-        yield return GetText(TagoBase + "getCtyCodeList?serviceKey=" + EncodeKey(key) + "&_type=json", t => json = t);
-        if (json == null) yield break;
-
-        List<JToken> items = ItemsOf(json);
-        if (items.Count == 0)
-        {
-            Debug.LogWarning("[MorningAlarm] 도시코드 목록을 받지 못했어요: " + ResultOf(json));
-            yield break;
-        }
-
-        StringBuilder sb = new StringBuilder("[MorningAlarm] TAGO 도시코드 목록 — 사는 지역의 코드를 CommuteManager 의 Tago City Code 에 넣으세요\n");
-        foreach (JToken it in items)
-            sb.Append(it["citycode"]).Append(" : ").Append(it["cityname"]).Append("\n");
-        Debug.Log(sb.ToString());
-    }
-
-    IEnumerator FetchBusSchedule(string key, string cityCode, string busNo, Action<BusSchedule> done)
-    {
-        string k = EncodeKey(key);
-
-        // 1) 노선번호 → 노선ID
-        string json1 = null;
-        yield return GetText(TagoBase + "getRouteNoList?serviceKey=" + k + "&_type=json&cityCode=" +
-                             UnityWebRequest.EscapeURL(cityCode) + "&routeNo=" + UnityWebRequest.EscapeURL(busNo) +
-                             "&numOfRows=50&pageNo=1", t => json1 = t);
-        if (json1 == null) { done(null); yield break; }
-
-        string routeId = null;
-        foreach (JToken it in ItemsOf(json1))
-        {
-            // 번호가 정확히 같은 노선만 사용 (402 로 검색하면 4021 같은 것도 같이 나오기 때문)
-            if (it["routeno"]?.ToString() == busNo) { routeId = it["routeid"]?.ToString(); break; }
-        }
-        if (string.IsNullOrEmpty(routeId))
-        {
-            Debug.LogWarning("[MorningAlarm] '" + busNo + "' 노선을 찾지 못했어요: " + ResultOf(json1));
-            done(null);
-            yield break;
-        }
-
-        // 2) 노선ID → 첫차·막차·배차간격
-        string json2 = null;
-        yield return GetText(TagoBase + "getRouteInfoIem?serviceKey=" + k + "&_type=json&cityCode=" +
-                             UnityWebRequest.EscapeURL(cityCode) + "&routeId=" + UnityWebRequest.EscapeURL(routeId), t => json2 = t);
-        if (json2 == null) { done(null); yield break; }
-
-        List<JToken> info = ItemsOf(json2);
-        if (info.Count == 0)
-        {
-            Debug.LogWarning("[MorningAlarm] 노선 정보를 받지 못했어요: " + ResultOf(json2));
-            done(null);
-            yield break;
-        }
-
-        JToken r = info[0];
-        BusSchedule s = new BusSchedule();
-        s.firstMinute = ParseHHMM(r["startvehicletime"]?.ToString());
-        s.lastMinute = ParseHHMM(r["endvehicletime"]?.ToString());
-        if (s.firstMinute >= 0 && s.lastMinute >= 0 && s.lastMinute < s.firstMinute) s.lastMinute += 1440;   // 막차가 자정을 넘김
-        s.weekdayInterval = ParseInt(r["intervaltime"]?.ToString());
-        s.saturdayInterval = ParseInt(r["intervalsattime"]?.ToString());
-        s.sundayInterval = ParseInt(r["intervalsuntime"]?.ToString());
-        done(s);
-    }
-
-    // "0610" / "610" → 370 (분). 값이 없으면 -1
-    static int ParseHHMM(string v)
-    {
-        if (string.IsNullOrEmpty(v)) return -1;
-        string d = "";
-        foreach (char ch in v) if (ch >= '0' && ch <= '9') d += ch;
-        if (d.Length < 3 || d.Length > 4) return -1;
-        d = d.PadLeft(4, '0');
-        int h = int.Parse(d.Substring(0, 2)), m = int.Parse(d.Substring(2, 2));
-        return (h > 29 || m > 59) ? -1 : h * 60 + m;
-    }
-
-    static int ParseInt(string v)
-    {
-        int n;
-        return int.TryParse(v, out n) && n > 0 ? n : 0;
-    }
-
-    static string Hhmm(int minute)
-    {
-        minute %= 1440;
-        return (minute / 60).ToString("00") + ":" + (minute % 60).ToString("00");
-    }
-
-    // 알림에 덧붙일 운행 정보 한 줄 (첫차 전 / 막차 후 경고, 또는 배차간격)
-    static string ScheduleNote(RouteInfo route, DateTime boardBy, DayOfWeek day)
-    {
-        BusSchedule s = route.schedule;
-        if (s == null) return null;
-
-        int interval = day == DayOfWeek.Saturday ? s.saturdayInterval
-                     : day == DayOfWeek.Sunday ? s.sundayInterval
-                     : s.weekdayInterval;
-        if (interval <= 0) interval = Mathf.Max(s.weekdayInterval, Mathf.Max(s.saturdayInterval, s.sundayInterval));
-
-        int at = boardBy.Hour * 60 + boardBy.Minute;
-        string no = route.busNo + "번";
-
-        if (s.firstMinute >= 0 && at < s.firstMinute)
-            return "※ " + no + " 첫차는 " + Hhmm(s.firstMinute) + "이라 그 전에는 다니지 않아요.";
-        if (s.lastMinute >= 0 && at > s.lastMinute)
-            return "※ " + no + " 막차(" + Hhmm(s.lastMinute) + ")가 끝난 시간이에요.";
-
-        StringBuilder sb = new StringBuilder(no);
-        if (interval > 0) sb.Append("은 약 ").Append(interval).Append("분 간격으로 다녀요");
-        else sb.Append("은 운행 중이에요");
-        if (s.firstMinute >= 0 && s.lastMinute >= 0)
-            sb.Append(" (첫차 ").Append(Hhmm(s.firstMinute)).Append(" · 막차 ").Append(Hhmm(s.lastMinute)).Append(")");
         return sb.ToString();
     }
 
@@ -791,13 +577,12 @@ public class MorningAlarmService : MonoBehaviour
         return "오늘도 좋은 하루 보내세요.";
     }
 
-    static void Compose(AlarmPlan a, Dictionary<string, HourWx> weather, RouteInfo route, string stopTitle,
+    static void Compose(AlarmPlan a, Dictionary<string, HourWx> weather, BusSnapshot bus, string stopTitle,
         out string title, out string body)
     {
         DateTime goal = a.classStart.AddMinutes(-ArriveBeforeClassMinutes);
-        DateTime leave = route != null
-            ? goal.AddMinutes(-Math.Ceiling(route.totalMinutes))
-            : a.classStart.AddMinutes(-FallbackLeaveBeforeClass);
+        // 총 통학시간을 모르므로 출발 시각을 역산하지 않음. 날씨는 수업 1시간 전 시각 기준.
+        DateTime leave = a.classStart.AddMinutes(-WeatherBeforeClassMinutes);
         DateTime back = a.classEnd;
 
         HourWx wLeave = null, wBack = null;
@@ -813,22 +598,16 @@ public class MorningAlarmService : MonoBehaviour
         string tip = Tip(wLeave, wBack);
 
         StringBuilder sb = new StringBuilder();
-        sb.Append("집 나설 때(").Append(leave.ToString("HH:mm")).Append(") ").Append(p1);
+        sb.Append("수업 1시간 전(").Append(leave.ToString("HH:mm")).Append(") ").Append(p1);
         sb.Append(" / 돌아올 때(").Append(back.ToString("HH:mm")).Append(") ").Append(p2);
         if (!string.IsNullOrEmpty(tip)) sb.Append("\n").Append(tip);
 
-        if (route != null)
+        string busText = BusLines(bus, a.fireTime);
+        if (!string.IsNullOrEmpty(busText))
         {
-            DateTime boardBy = leave.AddMinutes(route.firstWalkMinutes);
-            sb.Append("\n").Append(boardBy.ToString("HH:mm")).Append("까지 ");
-            sb.Append(string.IsNullOrEmpty(route.boardStop) ? "정류장" : route.boardStop + " 정류장");
-            if (string.IsNullOrEmpty(route.boardLine)) sb.Append(" 도착");
-            else if (route.boardIsBus) sb.Append("에서 ").Append(route.boardLine).Append("를 타야 해요");   // 09:29까지 덕연농장입구 정류장에서 402번 버스를 타야 해요
-            else sb.Append("에서 ").Append(route.boardLine).Append(" 탑승");
-            sb.Append("\n").Append(stopTitle).Append(" 도착 목표 ").Append(goal.ToString("HH:mm"));
-            string note = ScheduleNote(route, boardBy, a.classStart.DayOfWeek);
-            if (!string.IsNullOrEmpty(note)) sb.Append("\n").Append(note);
-            if (leave <= a.fireTime) sb.Append("\n※ 출발 시각이 거의 됐어요. 서두르세요!");
+            sb.Append("\n").Append(busText);
+            sb.Append("\n").Append(stopTitle).Append(" 도착 목표 ").Append(goal.ToString("HH:mm")).Append(" (수업 ")
+              .Append(ArriveBeforeClassMinutes).Append("분 전)");
         }
 
         title = "등교 준비 · 첫 수업 " + a.classStart.ToString("HH:mm");

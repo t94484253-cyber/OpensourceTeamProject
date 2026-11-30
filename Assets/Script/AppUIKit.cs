@@ -25,9 +25,9 @@ public class AppUIKit
 
     // ───── 하단 탭 / 씬 이름 (Build Settings 의 씬 이름과 똑같이) ─────
     public const string HomeScene = "MainScene";
-    public static readonly string[] TabKeys = { "calendar", "weather", "timetable", "traffic" };
-    public static readonly string[] TabNames = { "캘린더", "날씨", "시간표", "교통" };
-    public static readonly string[] TabScenes = { "calender Scene", "weather Scene", "time Table Scene", "traffic Scene" };
+    public static readonly string[] TabKeys = { "calendar", "weather", "timetable", "traffic", "alarm" };
+    public static readonly string[] TabNames = { "캘린더", "날씨", "시간표", "교통", "알람" };
+    public static readonly string[] TabScenes = { "calender Scene", "weather Scene", "time Table Scene", "traffic Scene", "alarm Scene" };
 
     public readonly TMP_FontAsset Font;
     readonly Sprite round;

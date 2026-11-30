@@ -20,4 +20,7 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/Scenes/traffic Scene.unity
     guid: 9c9a75935081c7743bc37e7f2ed10958
+  - enabled: 1
+    path: Assets/Scenes/alarm Scene.unity
+    guid: 027b1ae386034f36af235d59f9b18bd4
   m_configObjects: {}

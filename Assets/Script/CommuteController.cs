@@ -1,34 +1,29 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Text;
-using Newtonsoft.Json.Linq;
 using UnityEngine;
-using UnityEngine.Networking;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 #if UNITY_ANDROID
 using UnityEngine.Android;
 #endif
 
+/// <summary>
+/// 현재 위치 → 학교 후문 정류장 방면 버스를 공공데이터포털(TAGO) 실시간 정보만으로 보여 줍니다.
+///  1) 출발지·후문 근접 정류소 → 경유 노선 → 노선 경유 순번(nodeord)으로 정방향 정류장·노선만 선택
+///  2) 정류장 실시간 도착 예정(arrtime, arrprevstationcnt) 응답값 그대로 표시
+///  3) 노선 버스 위치(nodeord)로 "출발 정류장 순번 - 차량 순번 == 남은 정류장 수" 인 차량만 매칭
+/// 확인되지 않은 값(소요시간 등)은 추정하지 않습니다.
+/// </summary>
 public class CommuteController : MonoBehaviour
 {
     [Serializable] public class Place { public string title; public double latitude; public double longitude; }
-    [Header("교통 서비스에서 직접 요청 가능한 인증키")]
-    [SerializeField] string odsayKey;
-    [Header("공공데이터포털 인증키 (등교 알림의 버스 운행 정보: 첫차·막차·배차간격)")]
+    [Header("공공데이터포털(TAGO) 인증키 — 정류소·노선·실시간 도착·버스 위치 조회")]
     [SerializeField] string publicDataKey;
-    [Header("TAGO 도시코드 (비워 두면 Console 에 도시코드 목록이 출력됩니다)")]
-    [SerializeField] string tagoCityCode;
-    [Header("실제로 확인한 후문 하차 정류장")]
+    [Header("실제로 확인한 후문 하차 정류장 좌표")]
     [SerializeField] Place rearStop = new Place();
-    [Tooltip("ODsay 정류장 ID. 지자체 정류장 번호와 다릅니다.")]
-    [SerializeField] int rearStopOdsayId;
-    [Tooltip("켜면 지정 정류장에 정확히 하차하는 경로만 표시합니다. 끄면 후문 좌표까지의 주변 정류장 경로도 표시합니다.")]
-    [SerializeField] bool strictStopMatch = false;
-    int candidateCount;
     [Header("실제로 확인한 캠퍼스 건물 좌표")]
     [SerializeField] Place[] buildings = new Place[0];
     [Header("화면 연결")]
@@ -45,22 +40,26 @@ public class CommuteController : MonoBehaviour
     [Header("에디터에서만 사용할 출발 좌표: 직접 입력")]
     [SerializeField] double editorLatitude;
     [SerializeField] double editorLongitude;
+    [Header("실시간 갱신")]
+    [Tooltip("실시간 도착·위치 재조회 간격(초). 공공데이터포털 일일 호출 한도를 고려하세요.")]
+    [SerializeField] float refreshSeconds = 60f;
+    [Tooltip("검색 1회당 자동 재조회 최대 횟수")]
+    [SerializeField] int maxRefreshCount = 10;
 
-    const string TimetableKey = "ConvenienceApp.WeeklyTimetable.v1";
     readonly string[] days = { "월", "화", "수", "목", "금", "토", "일" };
-    [Serializable] class DayRecord { public bool registered; public int firstMinute; public int lastMinute; }
-    [Serializable] class Timetable { public DayRecord[] days; }
-    JArray routes;
-    RectTransform cardRoot;   // 경로 카드가 들어갈 칸 (CommuteAutoUI 가 연결)
+    RideSearchResult search;            // 마지막 검색 결과 (정방향 노선 + 실시간 상태)
+    DateTime searchedAt;
+    RectTransform cardRoot;             // 경로 카드가 들어갈 칸 (CommuteAutoUI 가 연결)
     Font cardFont;
     bool busy, locationStarted, hasLocation;
     double latitude, longitude;
+    Coroutine liveLoop;
 
     public void ConfigureUI(CampusTileMap m, Dropdown daysUI, Dropdown buildingsUI, Text result, Text status,
-        Button search, Button back, Button campus, Button location)
+        Button searchBtn, Button back, Button campus, Button location)
     {
         map = m; dayDropdown = daysUI; buildingDropdown = buildingsUI;
-        resultText = result; statusText = status; searchButton = search;
+        resultText = result; statusText = status; searchButton = searchBtn;
         backButton = back; campusButton = campus; myLocationButton = location;
     }
 
@@ -71,17 +70,19 @@ public class CommuteController : MonoBehaviour
         if (!map || !dayDropdown || !buildingDropdown || !resultText || !statusText || !searchButton)
         { Debug.LogError("교통 화면 필수 연결을 확인하세요."); enabled = false; return; }
         // 등교 알림이 같은 인증키·후문 좌표를 쓰도록 공유
-        MorningAlarmService.SaveCommuteConfig(odsayKey, rearStop.title, rearStop.latitude, rearStop.longitude);
-        MorningAlarmService.SaveBusInfoConfig(publicDataKey, tagoCityCode);
+        MorningAlarmService.SaveCommuteConfig(rearStop.title, rearStop.latitude, rearStop.longitude);
+        MorningAlarmService.SaveBusInfoConfig(publicDataKey);
+        // 요일 선택은 실시간 정보에는 쓰이지 않지만 화면 구성을 유지하기 위해 표시만 합니다.
         dayDropdown.ClearOptions();
         dayDropdown.AddOptions(days.Select(x => x + "요일").ToList());
         dayDropdown.value = ((int)DateTime.Now.DayOfWeek + 6) % 7;
+        dayDropdown.interactable = false;
         buildingDropdown.ClearOptions();
         buildingDropdown.AddOptions(buildings.Length == 0
             ? new List<string> { "인스펙터에서 건물을 등록하세요" }
             : buildings.Select(x => x == null ? "미등록" : x.title).ToList());
-        dayDropdown.onValueChanged.AddListener(_ => RenderRoutes());
-        buildingDropdown.onValueChanged.AddListener(_ => { FocusBuilding(); routes = null; ClearCards(); resultText.text = "목적지가 바뀌었어요. '현재 위치로 검색'을 눌러 주세요."; if (!busy) Search(); });
+        // 노선은 후문 정류장 기준이므로 건물이 바뀌면 하차 후 거리만 다시 그립니다.
+        buildingDropdown.onValueChanged.AddListener(_ => { FocusBuilding(); RenderRides(); });
         searchButton.onClick.AddListener(Search);
         if (backButton) backButton.onClick.AddListener(() => {
             if (Application.CanStreamedLevelBeLoaded(mainSceneName)) SceneManager.LoadScene(mainSceneName);
@@ -94,21 +95,18 @@ public class CommuteController : MonoBehaviour
         });
         RefreshPins();
         FocusCampus();
-        resultText.text = "가고 싶은 건물을 고르고 검색하세요.\n현재 위치에서 그 건물까지 지금 출발하면 어떤 버스를 타고 얼마나 걸리는지 보여 드려요.";
-        statusText.text = "현재 위치는 경로 검색할 때만 확인합니다.";
+        resultText.text = "가고 싶은 건물을 고르고 검색하세요.\n현재 위치 근처에서 후문 방면으로 가는 버스의 실시간 도착 예정 정보를 보여 드려요.";
+        statusText.text = "현재 위치는 검색할 때만 확인합니다.";
         // 필수 설정을 마치면 씬 진입 시 자동으로 첫 검색을 시작합니다.
-        if (!string.IsNullOrWhiteSpace(odsayKey) && (!strictStopMatch || (Valid(rearStop) && rearStopOdsayId > 0)) &&
-            buildings.Length > 0 && Valid(buildings[buildingDropdown.value])) Search();
+        if (!string.IsNullOrWhiteSpace(publicDataKey) && Valid(rearStop)) Search();
     }
     bool Valid(Place p) => p != null && !string.IsNullOrWhiteSpace(p.title) &&
         p.latitude >= -85 && p.latitude <= 85 && p.longitude >= -180 && p.longitude <= 180 &&
         !(p.latitude == 0 && p.longitude == 0);
+    Place SelectedBuilding() =>
+        buildings.Length > buildingDropdown.value && Valid(buildings[buildingDropdown.value]) ? buildings[buildingDropdown.value] : null;
     void FocusCampus() { if (Valid(rearStop)) map.Focus(rearStop.latitude, rearStop.longitude, 17); }
-    void FocusBuilding() {
-        if (buildings.Length > buildingDropdown.value && Valid(buildings[buildingDropdown.value])) {
-            Place p = buildings[buildingDropdown.value]; map.Focus(p.latitude, p.longitude, 18);
-        }
-    }
+    void FocusBuilding() { Place p = SelectedBuilding(); if (p != null) map.Focus(p.latitude, p.longitude, 18); }
     void RefreshPins()
     {
         map.ClearPins();
@@ -124,62 +122,164 @@ public class CommuteController : MonoBehaviour
     public void Search()
     {
         if (busy) return;
-        if (string.IsNullOrWhiteSpace(odsayKey)) { statusText.text = "교통 인증키를 입력하세요."; return; }
-        if (strictStopMatch && (!Valid(rearStop) || rearStopOdsayId <= 0)) { statusText.text = "후문 정류장 좌표와 ODsay 정류장 ID를 등록하세요."; return; }
-        if (buildings.Length == 0 || !Valid(buildings[buildingDropdown.value])) { statusText.text = "선택 건물의 이름과 좌표를 등록하세요."; return; }
+        if (string.IsNullOrWhiteSpace(publicDataKey)) { statusText.text = "공공데이터포털 인증키(Public Data Key)를 입력하세요."; return; }
+        if (!Valid(rearStop)) { statusText.text = "후문 정류장 이름과 좌표를 등록하세요."; return; }
         StartCoroutine(SearchRoutine());
     }
     IEnumerator SearchRoutine()
     {
         busy = true; searchButton.interactable = false;
-        routes = null; resultText.text = ""; ClearCards();
+        if (liveLoop != null) { StopCoroutine(liveLoop); liveLoop = null; }
+        search = null; resultText.text = ""; ClearCards();
         yield return AcquireLocation();
         if (!hasLocation) { Finish(); yield break; }
         RefreshPins();
-        Place dest = buildings[buildingDropdown.value];
-        statusText.text = "현재 위치에서 " + dest.title + "까지 경로 검색 중...";
-        string url = "https://api.odsay.com/v1/api/searchPubTransPathR?output=json&lang=0" +
-            "&SX=" + F(longitude) + "&SY=" + F(latitude) +
-            "&EX=" + F(dest.longitude) + "&EY=" + F(dest.latitude) +
-            "&apiKey=" + UnityWebRequest.EscapeURL(odsayKey.Trim());
-        using (UnityWebRequest req = UnityWebRequest.Get(url)) {
-            req.timeout = 25;
-            yield return req.SendWebRequest();
-            if (req.result != UnityWebRequest.Result.Success) {
-                // 인증키가 포함된 요청 URL은 로그에 출력하지 않습니다.
-                statusText.text = "교통 요청 실패. 인터넷·키의 직접 호출 허용 설정·이용 한도를 확인하세요.";
-                Finish(); yield break;
-            }
-            try {
-                JObject root = JObject.Parse(req.downloadHandler.text);
-                JToken error = root["error"];
-                if (error != null) {
-                    JToken e = error is JArray array ? array.First : error;
-                    statusText.text = "교통 서비스 안내: " + (e?["msg"]?.ToString() ?? "경로 검색 실패");
-                } else if ((int?)root["result"]?["searchType"] != 0) {
-                    statusText.text = "도시간 열차·시외버스 경로는 이 버전에서 지원하지 않습니다.";
-                } else {
-                    JArray found = root["result"]?["path"] as JArray;
-                    candidateCount = found == null ? 0 : found.Count;
-                    routes = new JArray();
-                    if (found != null) foreach (JToken route in found) {
-                        JArray segments = route["subPath"] as JArray;
-                        JToken lastRide = segments?.LastOrDefault(x => (int?)x["trafficType"] == 1 || (int?)x["trafficType"] == 2);
-                        // 좌표 근처 다른 정류장에 내리는 경로를 후문 하차라고 표시하지 않음
-                        if ((!strictStopMatch || (int?)lastRide?["endID"] == rearStopOdsayId) &&
-                            ((double?)route["info"]?["totalTime"] ?? 0) > 0)
-                            routes.Add(route.DeepClone());
-                    }
-                    statusText.text = routes.Count > 0
-                        ? "경로 " + routes.Count + "개 · 아래 결과를 위로 밀어 확인하세요."
-                        : "표시할 경로 없음 · 아래 안내를 확인하세요.";
-                    RenderRoutes();
-                }
-            } catch (Exception) { statusText.text = "응답을 해석하지 못했어요. API 제공 형식과 이용 권한을 확인하세요."; }
+
+        statusText.text = "출발지·후문 근처 정류소와 정방향 노선 확인 중...";
+        RideSearchResult found = null;
+        yield return TagoBusService.FindForwardRides(publicDataKey, latitude, longitude,
+            rearStop.latitude, rearStop.longitude, r => found = r);
+        searchedAt = DateTime.Now;
+
+        if (found.error != TagoErrorKind.None)
+        {
+            statusText.text = "[API 오류] " + TagoBusService.ErrorKindText(found.error) + " · " + found.errorMessage;
+            resultText.text = "공공데이터포털 요청이 실패해 정류장·노선을 확인하지 못했어요.\n" +
+                              "인터넷 연결, 인증키(활용신청 승인 여부: 정류소·노선·도착·위치정보 4개 서비스), 일일 호출 한도를 확인하세요.";
+            Finish(); yield break;
         }
+
+        search = found;
+        if (found.options.Count > 0)
+        {
+            statusText.text = "실시간 도착 예정 정보 조회 중...";
+            foreach (BusRideOption o in found.options) yield return TagoBusService.RefreshLive(publicDataKey, o);
+            // 도착 예정이 있는 노선 → 도착 예측 누락 → API 오류 순, 같은 그룹은 빨리 오는 순
+            found.options = found.options
+                .OrderBy(o => o.live.state == ArrivalState.Predicted ? 0 : o.live.state == ArrivalState.NoPrediction ? 1 : 2)
+                .ThenBy(o => o.live.state == ArrivalState.Predicted ? o.live.arrivals[0].arrSeconds : int.MaxValue)
+                .ThenBy(o => o.board.distance)
+                .ToList();
+        }
+        RenderRides();
+        UpdateStatus();
+        if (found.options.Count > 0) liveLoop = StartCoroutine(LiveLoop(found));
         Finish();
     }
     void Finish() { busy = false; if (searchButton) searchButton.interactable = true; }
+
+    // ───────── 실시간 갱신 ─────────
+
+    IEnumerator LiveLoop(RideSearchResult target)
+    {
+        for (int n = 0; n < maxRefreshCount; n++)
+        {
+            yield return new WaitForSecondsRealtime(Mathf.Max(20f, refreshSeconds));
+            if (target != search) yield break;
+            foreach (BusRideOption o in target.options)
+            {
+                yield return TagoBusService.RefreshLive(publicDataKey, o);
+                if (target != search) yield break;
+                UpdateCard(o);
+            }
+            UpdateStatus();
+        }
+        if (target == search && statusText) statusText.text += "\n자동 갱신 종료 · 다시 검색하면 최신 정보를 받아요.";
+        liveLoop = null;
+    }
+
+    void UpdateCard(BusRideOption o)
+    {
+        if (o.arrivalText != null)
+        {
+            Color c;
+            o.arrivalText.text = BusLiveText.Arrival(o, out c);
+            o.arrivalText.color = c;
+        }
+        if (o.locationText != null) o.locationText.text = BusLiveText.Location(o);
+    }
+
+    /// <summary>API 오류 / 도착 예측 누락 / 위치 식별 불가를 각각 따로 집계해 표시</summary>
+    void UpdateStatus()
+    {
+        if (search == null || !statusText) return;
+        List<BusRideOption> list = search.options;
+        if (list.Count == 0)
+        {
+            statusText.text = search.partialApiFailures > 0
+                ? "[API 오류] 일부 조회 실패 " + search.partialApiFailures + "건으로 정방향 노선을 확정하지 못했어요 · " + search.lastPartialError
+                : "후문 방면 정방향 노선 없음 (역방향 제외 " + search.reverseRejected + "개)";
+            return;
+        }
+        int predicted = list.Count(o => o.live.state == ArrivalState.Predicted);
+        int missing = list.Count(o => o.live.state == ArrivalState.NoPrediction);
+        int apiErr = list.Count(o => o.live.state == ArrivalState.ApiError);
+        var entries = list.Where(o => o.live.state == ArrivalState.Predicted).SelectMany(o => o.live.arrivals.Take(2)).ToList();
+        int unknownLoc = entries.Count(e => e.loc == VehicleLocState.NotFound || e.loc == VehicleLocState.Ambiguous || e.loc == VehicleLocState.NoStopCount);
+        int locApiErr = entries.Count(e => e.loc == VehicleLocState.ApiError);
+
+        StringBuilder b = new StringBuilder();
+        b.Append("정방향 노선 ").Append(list.Count).Append("개 · 도착 예정 ").Append(predicted);
+        b.Append(" · 도착 예측 누락 ").Append(missing).Append(" · API 오류 ").Append(apiErr + locApiErr);
+        b.Append(" · 위치 식별 불가 ").Append(unknownLoc);
+        if (search.partialApiFailures > 0) b.Append("\n(노선 탐색 중 일부 API 오류 ").Append(search.partialApiFailures).Append("건 — 결과가 불완전할 수 있음)");
+        b.Append("\n").Append(DateTime.Now.ToString("HH:mm:ss")).Append(" 갱신");
+        statusText.text = b.ToString();
+    }
+
+    // ───────── 화면 ─────────
+
+    void ClearCards()
+    {
+        if (search != null) foreach (BusRideOption o in search.options) { o.arrivalText = null; o.locationText = null; }
+        RouteCardView.Clear(cardRoot);
+    }
+
+    void RenderRides()
+    {
+        if (search == null) return;
+        ClearCards();
+        Place building = SelectedBuilding();
+        StringBuilder b = new StringBuilder();
+        b.AppendLine("현재 위치 → " + rearStop.title + " 하차" + (building != null ? " → " + building.title : ""));
+        b.AppendLine(searchedAt.ToString("HH:mm") + " 조회 · 정류장 실시간 도착 예정 정보만 표시");
+        if (search.options.Count == 0)
+        {
+            b.AppendLine();
+            if (search.originStopCount == 0) b.AppendLine("현재 위치 반경 안에서 공공데이터포털에 등록된 정류소를 찾지 못했어요.");
+            else if (search.destStopCount == 0) b.AppendLine("후문 좌표 반경 안에서 정류소를 찾지 못했어요. 후문 좌표를 확인하세요.");
+            else if (search.sharedRouteCount == 0) b.AppendLine("출발지 근처 정류소와 후문 근처 정류소를 함께 지나는 노선이 없어요. (환승 경로는 지원하지 않음)");
+            else b.AppendLine("공통 노선 " + search.sharedRouteCount + "개가 있지만 노선 경유 순번상 모두 후문 반대 방향이라 제외했어요.");
+            if (search.partialApiFailures > 0) b.AppendLine("※ 조회 중 API 오류 " + search.partialApiFailures + "건: " + search.lastPartialError);
+        }
+        double destWalk;
+        string footer = "도착 예정 시간은 공공데이터포털(TAGO) 실시간 응답값(arrtime)이며, 도보·승차 소요시간과 전체 통학시간은 제공하지 않습니다.\n" +
+                        "거리는 좌표 간 직선거리입니다.\n교통 정보 제공: 국토교통부 TAGO (공공데이터포털)";
+
+        if (cardRoot == null)
+        {
+            for (int i = 0; i < search.options.Count; i++)
+            {
+                BusRideOption o = search.options[i];
+                destWalk = building != null ? TagoBusService.Meters(o.alight.lat, o.alight.lon, building.latitude, building.longitude) : 0;
+                b.Append(RouteCardView.ToText(o, i + 1, building != null ? building.title : null, destWalk));
+            }
+            b.AppendLine("\n" + footer);
+            resultText.text = b.ToString();
+            return;
+        }
+        resultText.text = b.ToString();
+        for (int i = 0; i < search.options.Count; i++)
+        {
+            BusRideOption o = search.options[i];
+            destWalk = building != null ? TagoBusService.Meters(o.alight.lat, o.alight.lon, building.latitude, building.longitude) : 0;
+            RouteCardView.Add(cardRoot, cardFont, o, i + 1, building != null ? building.title : null, destWalk);
+        }
+        RouteCardView.AddNote(cardRoot, cardFont, footer);
+    }
+
+    // ───────── 위치 ─────────
+
     IEnumerator AcquireLocation()
     {
         hasLocation = false;
@@ -219,112 +319,4 @@ public class CommuteController : MonoBehaviour
     }
     void StopLocation() { if (locationStarted) { Input.location.Stop(); locationStarted = false; } }
     void OnDestroy() { StopLocation(); }
-    static string F(double value) => value.ToString(CultureInfo.InvariantCulture);
-    bool FirstClass(out DateTime date, out string error)
-    {
-        date = default; error = "";
-        try {
-            Timetable t = JsonUtility.FromJson<Timetable>(PlayerPrefs.GetString(TimetableKey, ""));
-            if (t?.days == null || t.days.Length != 7) { error = "먼저 시간표 씬에서 수업 시간을 저장하세요."; return false; }
-            DayRecord d = t.days[dayDropdown.value];
-            if (d == null || !d.registered) { error = "선택 요일에는 등록한 수업이 없어요."; return false; }
-            if (d.firstMinute < 0 || d.firstMinute >= 1440) { error = "시간표 시작 시각이 올바르지 않아요."; return false; }
-            int today = ((int)DateTime.Now.DayOfWeek + 6) % 7;
-            date = DateTime.Today.AddDays((dayDropdown.value - today + 7) % 7).AddMinutes(d.firstMinute);
-            if (date <= DateTime.Now) date = date.AddDays(7);
-            return true;
-        } catch { error = "시간표 저장 정보를 읽지 못했어요."; return false; }
-    }
-    void ClearCards() { RouteCardView.Clear(cardRoot); }
-    void RenderRoutes()
-    {
-        if (routes == null) return;
-        ClearCards();
-        if (buildings.Length <= buildingDropdown.value || !Valid(buildings[buildingDropdown.value])) {
-            resultText.text = "선택 건물의 이름과 좌표를 등록하세요."; return;
-        }
-        Place building = buildings[buildingDropdown.value];
-        DateTime now = DateTime.Now;
-        StringBuilder b = new StringBuilder();
-        b.AppendLine("현재 위치 → " + building.title);
-        b.AppendLine(now.ToString("HH:mm") + " 지금 출발 기준");
-        if (routes.Count == 0) b.AppendLine(strictStopMatch
-            ? "검색 후보 " + candidateCount + "개 중 지정 하차 정류장과 일치하는 경로가 없습니다. Strict Stop Match를 끄면 주변 정류장 경로도 표시합니다."
-            : "서비스가 표시 가능한 경로를 반환하지 않았습니다. 출발·목적지 좌표와 서비스 범위를 확인하세요.");
-
-        List<RouteData> list = routes
-            .OrderBy(x => (double?)x["info"]?["totalTime"] ?? double.MaxValue)
-            .Take(3)
-            .Select(x => RouteData.From(x, now))
-            .ToList();
-        string footer = "소요 시간은 예상이며 실제 운행·도착을 보장하지 않습니다.\n교통 정보 제공: ODsay";
-
-        if (cardRoot == null) {
-            for (int i = 0; i < list.Count; i++) b.Append(list[i].ToText(i + 1));
-            b.AppendLine("\n" + footer);
-            resultText.text = b.ToString();
-            return;
-        }
-        resultText.text = b.ToString();
-        for (int i = 0; i < list.Count; i++) RouteCardView.Add(cardRoot, cardFont, list[i], i + 1);
-        RouteCardView.AddNote(cardRoot, cardFont, footer);
-        StartArrivals(list);
-    }
-
-    // ───────── 실시간 도착 정보 (TAGO 버스도착정보) ─────────
-    Coroutine arrivalLoop;
-    void StartArrivals(List<RouteData> list)
-    {
-        if (arrivalLoop != null) StopCoroutine(arrivalLoop);
-        arrivalLoop = StartCoroutine(ArrivalLoop(list));
-    }
-
-    IEnumerator ArrivalLoop(List<RouteData> list)
-    {
-        const float refreshSeconds = 30f;
-        while (true)
-        {
-            bool anyAlive = false;
-            foreach (RouteData d in list)
-                foreach (RouteStep st in d.steps)
-                {
-                    if (st.type != 2 || st.arrivalText == null) continue;   // 화면이 바뀌어 사라졌으면 건너뜀
-                    anyAlive = true;
-                    yield return FillArrival(st);
-                }
-            if (!anyAlive) yield break;
-            yield return new WaitForSecondsRealtime(refreshSeconds);
-        }
-    }
-
-    IEnumerator FillArrival(RouteStep st)
-    {
-        if (string.IsNullOrWhiteSpace(publicDataKey)) { SetArrival(st, "공공데이터 인증키(Public Data Key)를 입력하면 실시간 도착이 보여요", false); yield break; }
-        if (string.IsNullOrWhiteSpace(tagoCityCode)) { SetArrival(st, "Tago City Code를 입력하면 실시간 도착이 보여요", false); yield break; }
-
-        List<string> rows = new List<string>();
-        bool anyBus = false;
-        foreach (string no in st.lines)
-        {
-            BusArrival.Result res = null;
-            yield return BusArrival.Fetch(publicDataKey, tagoCityCode.Trim(), no, st.startName, st.startLat, st.startLon, r => res = r);
-            if (st.arrivalText == null) yield break;   // 기다리는 사이 화면이 바뀜
-            if (res == null || !res.ok) { rows.Add(no + "  " + (res == null ? "도착 정보 없음" : res.message)); continue; }
-            if (res.items.Count == 0) { rows.Add(no + "  " + res.message); continue; }
-            anyBus = true;
-            ArrivalItem a = res.items[0];
-            string when = a.seconds < 60 ? "곧 도착" : Mathf.CeilToInt(a.seconds / 60f) + "분 후";
-            string away = a.stopsAway > 0 ? " · " + a.stopsAway + "정류장 전" : "";
-            string next = res.items.Count > 1 ? "  (다음 " + Mathf.CeilToInt(res.items[1].seconds / 60f) + "분 후)" : "";
-            rows.Add(no + "  " + when + away + next);
-        }
-        SetArrival(st, rows.Count == 0 ? "도착 정보 없음" : string.Join("\n", rows.ToArray()), anyBus);
-    }
-
-    void SetArrival(RouteStep st, string text, bool live)
-    {
-        if (st.arrivalText == null) return;
-        st.arrivalText.text = text;
-        st.arrivalText.color = live ? new Color32(214, 64, 55, 255) : new Color32(110, 120, 135, 255);
-    }
 }
